@@ -1,0 +1,59 @@
+# Keeps this fork on storytold/figcraft's latest release: merges it into main, which Railway deploys.
+# Needs the UPSTREAM_SYNC_TOKEN secret: a fine-grained token for this repository only, with
+# Contents and Workflows read/write (the built-in token may not push upstream's workflow changes).
+name: Sync upstream release
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Upstream tag or branch to merge (empty: the latest release)"
+        required: false
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+
+      - name: Merge the upstream release into main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          ref="${REF:-$(gh release view -R storytold/figcraft --json tagName --jq .tagName)}"
+          git remote add upstream https://github.com/storytold/figcraft.git
+          git fetch --no-tags upstream "$ref"
+          if git merge-base --is-ancestor FETCH_HEAD HEAD; then
+            echo "main already has $ref"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898499+github-actions[bot]@users.noreply.github.com"
+          # A conflict fails the job (GitHub emails you); main is left as it was.
+          git merge --no-edit -m "Merge upstream $ref" FETCH_HEAD
+          git push origin HEAD:main
+          echo "merged $ref into main" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep upstream's own workflows off in this fork
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows" --paginate \
+            --jq '.workflows[] | select(.state == "active" and .path != ".github/workflows/railway-upstream-sync.yml") | .id' |
+          while read -r id; do gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/$id/disable"; echo "disabled $id"; done
